@@ -106,8 +106,8 @@ aws lambda invoke --function-name cartography-vercel-lambda-loader \
 ## Schedule
 
 Daily at 06:00 UTC by default (`/cartography/vercel-lambda/schedule`). The
-schedule is created **`State: DISABLED`** in `template.yaml`. After a manual
-run succeeds, change it to `ENABLED` and redeploy.
+schedule is created **`State: ENABLED`** in `template.yaml`. To stop it, change
+it to `DISABLED` and redeploy.
 
 To change the time or the splits:
 
@@ -144,7 +144,7 @@ because `cartography.intel.vercel` imports them directly.
 ```
 vercel-lambda-loader/
 ├── README.md
-├── template.yaml            # Lambda, IAM, SG, sync + orchestrator state machines, schedule (DISABLED)
+├── template.yaml            # Lambda, IAM, SG, sync + orchestrator state machines, schedule (ENABLED)
 ├── Makefile                 # trimmed deps + vendored cartography at the pinned fork tag
 ├── requirements.txt
 ├── samconfig.example.toml   # copy to samconfig.toml (gitignored)

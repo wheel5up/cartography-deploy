@@ -16,7 +16,15 @@ Parameters:
     Description: Private subnet with outbound internet (NAT), same VPC as Neo4j.
   LambdaMemoryMb:
     Type: Number
-    Default: 1024
+    Default: 3008
+  RepoMapConcurrency:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    Description: >
+      Repos per org whose repo step runs at once. A split repo's parts always
+      run in order. 1 = fully serial. Above 1 relies on the Neo4j uniqueness
+      constraints (README) and shares the org's GitHub App rate limit.
   ScheduleDefault:
     Type: String
     Default: "cron(0 4 * * ? *)"
@@ -35,6 +43,14 @@ Parameters:
       Seed for /cartography/github-lambda/repo-splits: JSON object of
       org -> repo -> parts, for repos too big for one invocation (see
       src/handler.py). Empty means every repo runs as one invocation.
+  RepoSelectionJson:
+    Type: String
+    Default: '{"active_days": 180}'
+    Description: >
+      Seed for /cartography/github-lambda/repo-selection:
+      {"active_days": N, "include": {org: [repo]}, "exclude": {org: [repo]}}.
+      Only selected repos get the per-repo step; every repo still gets a node.
+      No active_days means every repo is selected.
 
 Resources:
 
@@ -111,6 +127,7 @@ Resources:
                   - !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cartography/github/commit-lookback-days"
                   - !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cartography/github-lambda/repo-splits"
                   - !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cartography/github-lambda/ghcr-splits"
+                  - !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cartography/github-lambda/repo-selection"
                   - !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cartography/github-lambda/orgs"
                   - !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cartography/github/domains-pat"
       Tags:
@@ -340,6 +357,12 @@ Resources:
   # always passes its shared tag.
   GitHubOrgOrchestrator:
     Type: AWS::StepFunctions::StateMachine
+    Metadata:
+      cfn-lint:
+        config:
+          # cfn-lint's schema predates JSONata MaxConcurrency expressions
+          # (valid per validate-state-machine-definition).
+          ignore_checks: [E3601]
     Properties:
       StateMachineName: cartography-github-lambda-org-orchestrator
       RoleArn: !GetAtt OrchestratorRole.Arn
@@ -350,6 +373,7 @@ Resources:
           - CloudWatchLogsLogGroup: { LogGroupArn: !GetAtt StateMachineLogGroup.Arn }
       DefinitionSubstitutions:
         Sync: !Ref GitHubSyncStateMachine
+        RepoMapConcurrency: !Ref RepoMapConcurrency
       Definition:
         QueryLanguage: JSONata
         StartAt: Init
@@ -389,6 +413,7 @@ Resources:
               Input: { step: expand_targets, org: "{% $org %}", repos: "{% $targetRepos %}" }
             Assign:
               items: "{% $states.result.Output.items %}"
+              groups: "{% $states.result.Output.groups %}"
               cleanup: false
             Output: {}
             Next: Repos
@@ -403,9 +428,44 @@ Resources:
               Input: { step: org_core, org: "{% $org %}", update_tag: "{% $tag %}" }
             Assign:
               items: "{% $states.result.Output.items %}"
+              groups: "{% $states.result.Output.groups %}"
               orgSafe: "{% $states.result.Output.orgSafe %}"
               reposComplete: "{% $states.result.Output.reposComplete %}"
               cleanup: true
+            Output: {}
+            Next: OrgSteps
+
+          # Org-level modules split out of org_core (too slow / too much memory
+          # together in a large org). Serial, same tag, no cleanup. Each
+          # returns orgSafe flags, merged into org_core's for org_finalize.
+          # A failure here fails the run before any cleanup.
+          OrgSteps:
+            Type: Map
+            Items: [org_collaborators, org_dependabot, org_teams]
+            MaxConcurrency: 1
+            ItemSelector:
+              step: "{% $states.context.Map.Item.Value %}"
+              org: "{% $org %}"
+              tag: "{% $tag %}"
+              prefix: "{% $prefix %}"
+            ItemProcessor:
+              ProcessorConfig: { Mode: INLINE }
+              StartAt: OrgStep
+              States:
+                OrgStep:
+                  Type: Task
+                  Resource: arn:aws:states:::states:startExecution.sync:2
+                  Arguments:
+                    StateMachineArn: "${Sync}"
+                    Name: "{% $substring($states.input.prefix & '-' & $replace($states.input.step, '_', '-'), 0, 80) %}"
+                    Input:
+                      step: "{% $states.input.step %}"
+                      org: "{% $states.input.org %}"
+                      update_tag: "{% $states.input.tag %}"
+                  Output: "{% $states.result.Output %}"
+                  End: true
+            Assign:
+              orgSafe: "{% $merge($append([$orgSafe], $states.result.orgSafe)) %}"
             Output: {}
             Next: CoreOnly?
 
@@ -498,69 +558,90 @@ Resources:
             Output: { step: org_ghcr_only, org: "{% $org %}", status: SUCCEEDED, updateTag: "{% $tag %}", parts: "{% $ghcrParts %}", orgSafe: "{% $orgSafe %}" }
             End: true
 
-          # One child sync execution per {repo, part}. Serial per org (one App
-          # token per org). Each item catches its own failure so every repo
-          # still runs; failures are collected and gate org_finalize.
-          # Item results are {} or {"failed": "repo:part"} only, so the Map
-          # result stays small however many repos there are.
+          # One Map iteration per repo (org_core's `groups`), RepoMapConcurrency
+          # repos at a time. Inside it, one child sync execution per part,
+          # SERIAL in list order: a split repo's codeowners part reads the
+          # manifests its earlier deps parts loaded. Each part catches its own
+          # failure so every part and repo still runs; failures are collected
+          # ("repo:part", same as before grouping) and gate org_finalize, which
+          # checks coverage against the flat `items`.
+          # Iteration results are {"failed": [...]} only, so the Map result
+          # stays small however many repos there are.
           Repos:
             Type: Map
-            Items: "{% $items %}"
-            MaxConcurrency: 1
+            Items: "{% $groups %}"
+            MaxConcurrency: "{% ${RepoMapConcurrency} %}"
             ItemSelector:
               repo: "{% $states.context.Map.Item.Value.repo %}"
-              part: "{% $states.context.Map.Item.Value.part %}"
+              parts: "{% $states.context.Map.Item.Value.parts %}"
               org: "{% $org %}"
               tag: "{% $tag %}"
               prefix: "{% $prefix %}"
             ItemProcessor:
               ProcessorConfig: { Mode: DISTRIBUTED, ExecutionType: STANDARD }
-              StartAt: Repo
+              StartAt: Parts
               States:
-                Repo:
-                  Type: Task
-                  Resource: arn:aws:states:::states:startExecution.sync:2
-                  Arguments:
-                    StateMachineArn: "${Sync}"
-                    # Execution names: [A-Za-z0-9-_], max 80 chars, unique per
-                    # attempt (a retry is a NEW child execution): first attempt
-                    # ...-p<part>, retry ...-p<part>-r1. The suffix is appended
-                    # after truncation so it is never cut off.
-                    Name: >-
-                      {% $substring($states.input.prefix & '-'
-                         & $replace($states.input.repo, /[^A-Za-z0-9_-]/, '_')
-                         & '-p' & $string($states.input.part), 0, 76)
-                         & ($states.context.State.RetryCount > 0
-                            ? '-r' & $string($states.context.State.RetryCount) : '') %}
-                    Input:
-                      step: repo
-                      org: "{% $states.input.org %}"
-                      repo: "{% $states.input.repo %}"
-                      part: "{% $states.input.part %}"
-                      update_tag: "{% $states.input.tag %}"
-                  Retry:
-                    - ErrorEquals: [StepFunctions.ExecutionLimitExceeded, StepFunctions.ServiceException]
-                      IntervalSeconds: 2
-                      MaxAttempts: 3
-                      BackoffRate: 2
-                    # The child -sync execution ended FAILED (handler error,
-                    # Lambda timeout/crash): run this repo once more as a new
-                    # execution. Repo steps only MERGE under the same tag and
-                    # never delete, so a re-run is safe.
-                    - ErrorEquals: [States.TaskFailed]
-                      IntervalSeconds: 30
-                      MaxAttempts: 1
-                  Catch:
-                    - ErrorEquals: ["States.ALL"]
-                      Output: { failed: "{% $states.input.repo & ':' & $string($states.input.part) %}" }
-                      Next: RepoDone
-                  Output: {}
-                  Next: RepoDone
-                RepoDone:
-                  Type: Pass
+                Parts:
+                  Type: Map
+                  Items: "{% $states.input.parts %}"
+                  MaxConcurrency: 1
+                  ItemSelector:
+                    repo: "{% $states.input.repo %}"
+                    part: "{% $states.context.Map.Item.Value %}"
+                    org: "{% $states.input.org %}"
+                    tag: "{% $states.input.tag %}"
+                    prefix: "{% $states.input.prefix %}"
+                  ItemProcessor:
+                    ProcessorConfig: { Mode: INLINE }
+                    StartAt: Repo
+                    States:
+                      Repo:
+                        Type: Task
+                        Resource: arn:aws:states:::states:startExecution.sync:2
+                        Arguments:
+                          StateMachineArn: "${Sync}"
+                          # Execution names: [A-Za-z0-9-_], max 80 chars, unique per
+                          # attempt (a retry is a NEW child execution): first attempt
+                          # ...-p<part>, retry ...-p<part>-r1. The suffix is appended
+                          # after truncation so it is never cut off.
+                          Name: >-
+                            {% $substring($states.input.prefix & '-'
+                               & $replace($states.input.repo, /[^A-Za-z0-9_-]/, '_')
+                               & '-p' & $string($states.input.part), 0, 76)
+                               & ($states.context.State.RetryCount > 0
+                                  ? '-r' & $string($states.context.State.RetryCount) : '') %}
+                          Input:
+                            step: repo
+                            org: "{% $states.input.org %}"
+                            repo: "{% $states.input.repo %}"
+                            part: "{% $states.input.part %}"
+                            update_tag: "{% $states.input.tag %}"
+                        Retry:
+                          - ErrorEquals: [StepFunctions.ExecutionLimitExceeded, StepFunctions.ServiceException]
+                            IntervalSeconds: 2
+                            MaxAttempts: 3
+                            BackoffRate: 2
+                          # The child -sync execution ended FAILED (handler error,
+                          # Lambda timeout/crash): run this part once more as a new
+                          # execution. Repo steps only MERGE under the same tag and
+                          # never delete, so a re-run is safe.
+                          - ErrorEquals: [States.TaskFailed]
+                            IntervalSeconds: 30
+                            MaxAttempts: 1
+                        Catch:
+                          - ErrorEquals: ["States.ALL"]
+                            Output: { failed: "{% $states.input.repo & ':' & $string($states.input.part) %}" }
+                            Next: PartDone
+                        Output: {}
+                        Next: PartDone
+                      PartDone:
+                        Type: Pass
+                        End: true
+                  Output:
+                    failed: "{% $append([], $states.result[$exists(failed)].failed) %}"
                   End: true
             Assign:
-              failed: "{% $append([], $states.result[$exists(failed)].failed) %}"
+              failed: "{% $append([], $states.result.failed) %}"
             Output: {}
             Next: AnyFailed?
 
@@ -710,6 +791,18 @@ Resources:
       Type: String
       Tier: Advanced
       Value: !Ref RepoSplitsJson
+      Tags: { Project: cartography }
+
+  # ── Repo selection (which repos get the per-repo step; see src/handler.py) ─
+  # CloudFormation seeds this on create only; edit live with
+  # `aws ssm put-parameter --overwrite` (no redeploy).
+  RepoSelectionParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /cartography/github-lambda/repo-selection
+      Type: String
+      Tier: Advanced
+      Value: !Ref RepoSelectionJson
       Tags: { Project: cartography }
 
   # ── Schedule (created DISABLED until EC2-vs-Lambda comparison passes) ──

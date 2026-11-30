@@ -125,6 +125,23 @@ def test_build_items_unsplit_and_split():
     ]
 
 
+def test_build_groups_keeps_parts_together_in_order():
+    splits = h._validate_splits({"example-org": {"ue": UE_SPLIT}}, "example-org")
+    items = h.build_items(["zeta", "UE", "alpha"], splits)
+    groups = h.build_groups(items)
+    assert groups == [
+        {"repo": "UE", "parts": list(range(len(UE_SPLIT)))},
+        {"repo": "alpha", "parts": [0]},
+        {"repo": "zeta", "parts": [0]},
+    ]
+    # flattening the groups gives back exactly the items org_finalize checks
+    assert [{"repo": g["repo"], "part": p} for g in groups for p in g["parts"]] == items
+
+
+def test_build_groups_empty():
+    assert h.build_groups([]) == []
+
+
 def test_build_items_no_config():
     assert h.build_items(["b", "a"], {}) == [{"repo": "a", "part": 0}, {"repo": "b", "part": 0}]
 
@@ -337,8 +354,9 @@ def test_range_bounds(monkeypatch):
 class FakeSession:
     """Records writes; reports which manifest ids 'exist' in the graph."""
 
-    def __init__(self, existing_ids):
+    def __init__(self, existing_ids, restamp_shortfall=0):
         self.existing = set(existing_ids)
+        self.shortfall = restamp_shortfall
         self.writes = []
 
     def execute_write(self, fn):
@@ -346,25 +364,42 @@ class FakeSession:
             def __init__(s, outer): s.outer = outer
             def run(s, q, **p):
                 s.outer.writes.append((q, p))
-                ids = p.get("manifest_ids", [])
-                n = len([i for i in ids if i in s.outer.existing])
+                n = len(p.get("manifest_ids", [])) - s.outer.shortfall
                 class R:
                     def data(self_): return [{"carried": n}]
                 return R()
         return fn(Tx(self))
 
     def execute_read(self, fn, query, **params):
-        return [{"id": i} for i in params["ids"] if i in self.existing]
+        return [{"id": i, "last_fetched": 1} for i in params["ids"] if i in self.existing]
 
 
-def test_carry_forward_existing_and_never_synced():
+def test_carry_forward_existing_and_never_synced(monkeypatch):
     repo = "https://github.com/o/r"
-    sess = FakeSession({f"{repo}#/a"})
-    carried, never = h._carry_forward(sess, repo, ["/a", "/b"], TAG)
-    assert carried == 1 and never == ["/b"]
-    q, p = sess.writes[0]
-    assert p["update_tag"] == TAG and p["repo_url"] == repo
-    assert p["manifest_ids"] == [f"{repo}#/a", f"{repo}#/b"]
+    placeholders = []
+    monkeypatch.setattr(
+        h.repos, "load_github_dependency_manifests",
+        lambda s, tag, ms, org: placeholders.append((tag, ms, org)),
+    )
+    sess = FakeSession({f"{repo}#/o/r/blob/main/a"})
+    cf = h._carry_forward(sess, repo, ["/o/r/blob/main/a", "/o/r/blob/main/b"], TAG, "org", "main")
+    assert cf["carried"] == 1 and cf["never_synced"] == ["/o/r/blob/main/b"] and cf["restamped_ok"]
+    (tag, ms, org), = placeholders
+    assert tag == TAG and org == "org"
+    assert ms[0]["id"] == f"{repo}#/o/r/blob/main/b" and ms[0]["dependencies_count"] is None
+    assert ms[0]["repo_url"] == repo and ms[0]["repo_relative_path"] == "b"
+    queries = [q for q, _ in sess.writes]
+    assert queries == [h._CARRY_FORWARD_QUERY, h._MARK_FAILED_QUERY]
+    for _, p in sess.writes:
+        assert p["update_tag"] == TAG
+        assert p["manifest_ids"] == [f"{repo}#/o/r/blob/main/a", f"{repo}#/o/r/blob/main/b"]
+
+
+def test_carry_forward_restamp_shortfall_is_unsafe():
+    repo = "https://github.com/o/r"
+    sess = FakeSession({f"{repo}#/a", f"{repo}#/b"}, restamp_shortfall=1)
+    cf = h._carry_forward(sess, repo, ["/a", "/b"], TAG, "org", "main")
+    assert cf["restamped_ok"] is False and cf["restamped"] == 1
 
 
 def test_carry_forward_query_restamps_everything_cleanup_checks():
@@ -373,11 +408,12 @@ def test_carry_forward_query_restamps_everything_cleanup_checks():
                    "d.lastupdated", "rq.lastupdated", "cm.lastupdated", "rq.manifest_path = m.blob_path"):
         assert needle in q, needle
     assert "g2_last_fetched" not in q  # carry-forward must not claim a fetch
+    assert "g2_last_fetched" not in h._MARK_FAILED_QUERY
 
 
 def test_carry_forward_noop():
     sess = FakeSession(set())
-    assert h._carry_forward(sess, "u", [], TAG) == (0, [])
+    assert h._carry_forward(sess, "u", [], TAG, "org", "main")["restamped_ok"] is True
     assert sess.writes == []
 
 

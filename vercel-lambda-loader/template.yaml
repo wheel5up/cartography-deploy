@@ -77,7 +77,7 @@ Parameters:
       schedule that triggers cartography-vercel-lambda-orchestrator daily.
       Default 06:00 UTC; each loader has its own default slot so runs
       don't overlap.
-      This stack's own schedule is created DISABLED (see
+      This stack's own schedule is created ENABLED (see
       CartographyVercelLambdaSchedule). To change the live
       schedule: update the SSM parameter and redeploy (the
       ScheduleExpression below is resolved from SSM at deploy time;
@@ -738,7 +738,7 @@ Resources:
       Description: >
         EventBridge schedule expression for the daily
         cartography-vercel-lambda-orchestrator run. Resolved into the
-        schedule at deploy time. The schedule itself is created DISABLED
+        schedule at deploy time. The schedule itself is created ENABLED
         (see CartographyVercelLambdaSchedule).
       Tags:
         Project: cartography
@@ -773,15 +773,15 @@ Resources:
   # ../okta-lambda-loader/template.yaml's CartographyOktaLambdaSchedule
   # uses (targets the ORCHESTRATOR, not the sync state machine directly).
   #
-  # Created DISABLED. Flip State: ENABLED to run the sync nightly.
+  # Created ENABLED. Set State: DISABLED to stop the nightly sync.
   CartographyVercelLambdaSchedule:
     Type: AWS::Scheduler::Schedule
     Properties:
       Name: cartography-vercel-lambda-daily
       Description: >
         Triggers the daily cartography-vercel-lambda-orchestrator run (full
-        default splits list). Created DISABLED.
-      State: DISABLED
+        default splits list). Created ENABLED.
+      State: ENABLED
       ScheduleExpression: !Sub "{{resolve:ssm:${VercelLambdaScheduleParameter}}}"
       ScheduleExpressionTimezone: UTC
       FlexibleTimeWindow:
@@ -812,4 +812,4 @@ Outputs:
     Description: CloudWatch log group for cartography-vercel-lambda-orchestrator execution logs
   ScheduleName:
     Value: !Ref CartographyVercelLambdaSchedule
-    Description: EventBridge schedule name for the daily sync run (created DISABLED)
+    Description: EventBridge schedule name for the daily sync run (created ENABLED)

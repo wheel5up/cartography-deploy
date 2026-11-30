@@ -5,7 +5,7 @@ the same way the state machine will. Writes to Neo4j (no cleanup unless you
 ask for org_finalize / unscoped_cleanup explicitly).
 
   PY=<cartography-venv>/bin/python
-  # org_core only (loads org-level data + repo nodes, no cleanup)
+  # org_core + its follow-on org steps (org-level data + repo nodes, no cleanup)
   $PY scripts/run_local.py org_core --org my-org
   # one or more repos (reuse the tag org_core printed)
   $PY scripts/run_local.py repo --org my-org --tag 1792... --repos repo-a,repo-b
@@ -29,6 +29,8 @@ for _var in ("NEO4J_URI", "AWS_REGION"):
 os.environ.setdefault("AWS_DEFAULT_REGION", os.environ["AWS_REGION"])
 
 import handler  # noqa: E402
+
+ORG_STEPS = ("org_collaborators", "org_dependabot", "org_teams")
 
 
 def call(event: dict) -> dict:
@@ -54,6 +56,8 @@ def main() -> int:
 
     if args.mode == "org_core":
         call({"step": "org_core", "org": args.org, "update_tag": tag})
+        for step in ORG_STEPS:
+            call({"step": step, "org": args.org, "update_tag": tag})
         return 0
 
     if args.mode == "repo":
@@ -77,6 +81,12 @@ def main() -> int:
     core = call({"step": "org_core", "org": args.org, "update_tag": tag})
     if core["status"] != "SUCCEEDED":
         return 1
+    org_safe = dict(core["orgSafe"])
+    for step in ORG_STEPS:
+        r = call({"step": step, "org": args.org, "update_tag": tag})
+        if r["status"] != "SUCCEEDED":
+            return 1
+        org_safe.update(r["orgSafe"])
     failed = []
     for it in core["items"]:
         r = call({"step": "repo", "org": args.org, "update_tag": tag, **it})
@@ -89,7 +99,7 @@ def main() -> int:
             "update_tag": tag,
             "items": core["items"],
             "failed": failed,
-            "org_safe": core["orgSafe"],
+            "org_safe": org_safe,
             "repos_complete": core["reposComplete"],
         }
     )

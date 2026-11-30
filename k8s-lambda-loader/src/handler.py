@@ -34,11 +34,14 @@ import base64
 import logging
 import os
 import re
+import ssl
 import time
 from typing import Any
 
 import boto3
 import neo4j
+import urllib3.connection
+import urllib3.util.ssl_
 import yaml
 from botocore.signers import RequestSigner
 
@@ -62,6 +65,24 @@ from cartography.util import run_typed_analysis_job
 
 logging.getLogger().setLevel(logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+# urllib3 on Python 3.13+ sets VERIFY_X509_STRICT, which rejects the CA certs of
+# older EKS clusters ("Missing Authority Key Identifier"). Clear only that flag;
+# chain-to-cluster-CA and hostname verification stay on, as with kubectl.
+def _relax_x509_strict() -> None:
+    _orig = urllib3.util.ssl_.create_urllib3_context
+
+    def _ctx(*args: Any, **kwargs: Any) -> ssl.SSLContext:
+        context = _orig(*args, **kwargs)
+        context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        return context
+
+    urllib3.util.ssl_.create_urllib3_context = _ctx
+    urllib3.connection.create_urllib3_context = _ctx
+
+
+_relax_x509_strict()
 
 CLUSTER_ARN_RE = re.compile(r"^arn:aws:eks:([a-z0-9-]+):(\d{12}):cluster/(.+)$")
 

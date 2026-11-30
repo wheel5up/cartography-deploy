@@ -33,7 +33,7 @@ Loaders, with their default schedule (UTC):
 | `okta-lambda-loader/` | Okta | 03:00 |
 | `github-lambda-loader/` | GitHub | 04:00 |
 | `k8s-lambda-loader/` | EKS clusters | 05:00 (disabled by default) |
-| `vercel-lambda-loader/` | Vercel | 06:00 (disabled by default) |
+| `vercel-lambda-loader/` | Vercel | 06:00 |
 | `snowflake-lambda-loader/` | Snowflake | 07:00 |
 | `kandji-lambda-loader/` | Kandji (Iru) | 08:00 |
 | `salesforce-lambda-loader/` | Salesforce | 08:30 (disabled by default) |

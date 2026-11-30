@@ -8,8 +8,15 @@ Actions are serial per-repo loops). This handler splits the same work into steps
 by cartography-github-lambda-sync (one execution = one invocation):
 
   org_core       per org. Org-level data + the repo listing (cheap bulk calls).
-                 Loads repo nodes. NO cleanup. Returns the {repo, part} items
-                 for the org-orchestrator's repo Map (split config applied).
+                 Loads repo nodes for every repo. NO cleanup. Returns the
+                 {repo, part} items (for org_finalize) and the same grouped by
+                 repo (the org-orchestrator's repo Map iterates groups), for
+                 selected repos only (repo selection + split config applied).
+  org_collaborators, org_dependabot, org_teams
+                 per org, serially right after org_core. Repo collaborators,
+                 Dependabot alerts, teams: split out of org_core because in a
+                 large org together they exceed 900s and 1 GB. NO cleanup.
+                 Each returns orgSafe flags merged into org_core's.
   ghcr_expand    per org, before the ghcr Map. GITHUB_GHCR_SPLITS_PARAM ->
                  part count (1 if unsplit). SSM-only, no I/O.
   ghcr           per org, after org_core, once per ghcr_expand part. GHCR:
@@ -38,7 +45,7 @@ by cartography-github-lambda-sync (one execution = one invocation):
                  (users, repos, dependencies, languages, owners, collaborators).
                  Refuses unless every org in /cartography/github-lambda/orgs has
                  a SUCCEEDED org_finalize under this update_tag.
-  expand_targets targeted run: repo names -> {repo, part} items. No I/O.
+  expand_targets targeted run: repo names -> {repo, part} items + groups. No I/O.
 
 Cleanup safety:
 cleanup deletes whatever this run did not touch, so it may only run after a
@@ -57,14 +64,15 @@ repos._transform_setup_cfg_requirements. Pinned tag means an upstream rename
 fails loudly at import, not silently.
 
 Event contract (all steps):
-  {"step": "expand_targets|org_core|ghcr_expand|ghcr|repo|org_finalize|unscoped_cleanup",
+  {"step": "expand_targets|org_core|org_collaborators|org_dependabot|org_teams|
+            ghcr_expand|ghcr|repo|org_finalize|unscoped_cleanup",
    "org": "<org login>",            # not needed for unscoped_cleanup
    "repo": "<repo name>", "part": n,# repo and ghcr steps only
    "repos": [...],                  # expand_targets only
    "update_tag": <int>,             # required except expand_targets: one tag per run
    "items": [...],                  # org_finalize: the {repo, part} items the Map ran
    "failed": [...],                 # org_finalize: the Map's failed "repo:part" list
-   "org_safe": {...},               # org_finalize: org_core's orgSafe
+   "org_safe": {...},               # org_finalize: org_core's + follow-on steps' orgSafe, merged
    "repos_complete": bool,          # org_finalize: org_core's reposComplete
    "org_results": [...]}            # unscoped_cleanup: every org_finalize result
 
@@ -77,6 +85,7 @@ Response: {"status": "SUCCEEDED|FAILED", "step", "org", "repo", "updateTag",
 """
 
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -239,7 +248,8 @@ SPLITS_PARAM = os.environ.get("GITHUB_SPLITS_PARAM", "/cartography/github-lambda
 #
 # SSM JSON: {"<org>": {"<repo>": [<part>, ...]}}. Repos NOT listed run as one
 # invocation with every module. A listed repo runs one invocation per part, in
-# list order (the repo Map is serial):
+# list order (one repo Map item per repo, its parts run serially inside it;
+# see build_groups):
 #   {"modules": [...]}                          subset of MODULES
 #   {"modules": ["deps"], "manifests": [lo,hi]} ONLY dependency-graph manifests at
 #                                               0-based positions [lo, hi) (hi null
@@ -408,6 +418,163 @@ def build_items(repo_names: list[str], org_splits: dict[str, list[dict[str, Any]
         n_parts = len(org_splits.get(name.lower()) or [None])
         items.extend({"repo": name, "part": i} for i in range(n_parts))
     return items
+
+
+def build_groups(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    The repo Map's iteration list: build_items() grouped by repo, item order
+    kept. The Map runs groups concurrently (RepoMapConcurrency) and each
+    group's parts serially, so a split repo's parts still run in list order.
+    """
+    groups: list[dict[str, Any]] = []
+    for item in items:
+        if groups and groups[-1]["repo"] == item["repo"]:
+            groups[-1]["parts"].append(item["part"])
+        else:
+            groups.append({"repo": item["repo"], "parts": [item["part"]]})
+    return groups
+
+
+# ---------------------------------------------------------------------------
+# Repo selection (which repos get the per-repo step)
+#
+# SSM JSON: {"active_days": 180,
+#            "include": {"<org>": ["<repo>", ...]},
+#            "exclude": {"<org>": ["<repo>", ...]}}
+# Every repo the App can see still gets its repo node from org_core. Only
+# selected repos get the per-repo step (deps, Actions, CODEOWNERS, webhooks,
+# commits). Selected = (not archived AND pushed within active_days) OR
+# include, minus exclude. Names are case-insensitive. Missing parameter or no
+# active_days = every repo is selected.
+#
+# The cutoff is fixed to the run (update_tag - active_days), so a repo can't
+# age out mid-run. A push during the run can only make an unselected repo
+# eligible; org_finalize allows for that (see _selected_at_finalize).
+# ---------------------------------------------------------------------------
+
+REPO_SELECTION_PARAM = os.environ.get(
+    "GITHUB_REPO_SELECTION_PARAM", "/cartography/github-lambda/repo-selection"
+)
+
+_REPO_ACTIVITY_QUERY = """
+query($org: String!, $cursor: String) {
+  organization(login: $org) {
+    repositories(first: 100, after: $cursor) {
+      pageInfo { endCursor hasNextPage }
+      nodes { name isArchived pushedAt createdAt visibility }
+    }
+  }
+}
+"""
+
+
+def _load_repo_selection() -> dict[str, Any]:
+    """Missing parameter = no selection (every repo). Other errors fail loudly."""
+    try:
+        raw = _ssm_get(REPO_SELECTION_PARAM)
+    except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ == "ParameterNotFound":
+            return {}
+        raise
+    return json.loads(raw) if raw.strip() else {}
+
+
+def _validate_repo_selection(selection: dict[str, Any], org: str) -> dict[str, Any]:
+    """This org's view: {"active_days": int|None, "include": set, "exclude": set}."""
+    if not isinstance(selection, dict):
+        raise ValueError(f"{REPO_SELECTION_PARAM} must be a JSON object")
+    days = selection.get("active_days")
+    if days is not None and (not isinstance(days, int) or isinstance(days, bool) or days <= 0):
+        raise ValueError(f"{REPO_SELECTION_PARAM}.active_days must be a positive integer")
+    out: dict[str, Any] = {"active_days": days}
+    for key in ("include", "exclude"):
+        lists = selection.get(key) or {}
+        names = (lists.get(org) or []) if isinstance(lists, dict) else None
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            raise ValueError(f"{REPO_SELECTION_PARAM}.{key} must be an object of org -> [repo names]")
+        out[key] = {n.lower() for n in names}
+    return out
+
+
+def _parse_ts(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+
+
+def _run_start(update_tag: int) -> datetime:
+    return datetime.fromtimestamp(update_tag, tz=timezone.utc)
+
+
+def select_repos(
+    activity: list[dict[str, Any]], selection: dict[str, Any], update_tag: int
+) -> list[str]:
+    """Repo names that get the per-repo step. `selection` from _validate_repo_selection."""
+    days = selection["active_days"]
+    cutoff = _run_start(update_tag) - timedelta(days=days) if days else None
+    selected = []
+    for r in activity:
+        name = r["name"]
+        if name.lower() in selection["exclude"]:
+            continue
+        pushed = _parse_ts(r.get("pushedAt"))
+        active = cutoff is None or (
+            not r.get("isArchived") and pushed is not None and pushed >= cutoff
+        )
+        if active or name.lower() in selection["include"]:
+            selected.append(name)
+    return sorted(selected)
+
+
+def _selected_at_finalize(
+    activity: list[dict[str, Any]],
+    selection: dict[str, Any],
+    update_tag: int,
+    ran_repos: set[str],
+) -> list[str]:
+    """
+    select_repos() over GitHub's listing now, adjusted for changes during the run:
+    - minus repos that only qualify because of a push during this run (pushed
+      after the run started, existed before it, not run). org_core saw them as
+      inactive, so skipping them is correct, not a coverage gap.
+    - plus repos that ran and still exist but no longer qualify (archived
+      mid-run). Running them was harmless.
+    Repos created during the run stay expected, same as without selection.
+    """
+    start = _run_start(update_tag)
+    late = {
+        r["name"]
+        for r in activity
+        if r["name"] not in ran_repos
+        and (_parse_ts(r.get("pushedAt")) or start) > start
+        and (_parse_ts(r.get("createdAt")) or start) <= start
+    }
+    still_there = {r["name"] for r in activity} & ran_repos
+    selected = set(select_repos(activity, selection, update_tag)) - late
+    return sorted(selected | still_there)
+
+
+def _list_repo_activity(token: Any, org: str) -> list[dict[str, Any]]:
+    """
+    name, isArchived, pushedAt, createdAt for every repo. Raises if a page
+    fails. Null nodes (inaccessible repos) are skipped, as repos.get() callers do.
+    """
+    out: list[dict[str, Any]] = []
+    cursor: str | None = None
+    while True:
+        resp = call_github_api(
+            _REPO_ACTIVITY_QUERY, json.dumps({"org": org, "cursor": cursor}), token, GRAPHQL_URL
+        )
+        conn = ((resp.get("data") or {}).get("organization") or {}).get("repositories")
+        if conn is None or resp.get("errors"):
+            raise RuntimeError(f"{org}: repo activity listing failed: {resp.get('errors')}")
+        for node in conn.get("nodes") or []:
+            if node is None or not node.get("name"):
+                logger.warning("%s: skipping null node in repo activity listing", org)
+                continue
+            out.append(node)
+        page = conn.get("pageInfo") or {}
+        if not page.get("hasNextPage"):
+            return out
+        cursor = page.get("endCursor")
 
 
 def _env_in_range(env_name: str, envs: Any) -> bool:
@@ -592,6 +759,66 @@ def _get_neo4j_driver() -> neo4j.Driver:
     )
 
 
+# ---------------------------------------------------------------------------
+# Uniqueness constraints for concurrent repo steps
+# ---------------------------------------------------------------------------
+# Labels that repo steps MERGE and that several repos share. Cartography only
+# creates plain indexes, and MERGE without a uniqueness constraint takes no
+# lock: two repo steps loading the same new node at once can each create it.
+# With the constraint the second MERGE waits and matches the first's node
+# (deadlocks are TransientErrors, retried by cartography's loader).
+# GitHubUser / ProgrammingLanguage are created by org-level steps (serial).
+UNIQUE_ID_LABELS = ("GitHubDependency", "GitHubAction", "PythonLibrary")
+
+_CONSTRAINED_LABELS_QUERY = """
+SHOW CONSTRAINTS YIELD type, entityType, labelsOrTypes, properties
+WHERE type IN ['UNIQUENESS', 'NODE_KEY'] AND entityType = 'NODE' AND properties = ['id']
+RETURN labelsOrTypes[0] AS label
+"""
+
+_PLAIN_ID_INDEX_QUERY = """
+SHOW INDEXES YIELD name, entityType, labelsOrTypes, properties, owningConstraint
+WHERE entityType = 'NODE' AND labelsOrTypes = [$label] AND properties = ['id']
+      AND owningConstraint IS NULL
+RETURN name
+"""
+
+
+def _missing_constraints(session: neo4j.Session) -> list[str]:
+    rows = session.run(_CONSTRAINED_LABELS_QUERY).data()
+    have = {r["label"] for r in rows}
+    return [label for label in UNIQUE_ID_LABELS if label not in have]
+
+
+def _ensure_unique_constraints(session: neo4j.Session) -> list[str]:
+    """
+    Idempotent. For each label in UNIQUE_ID_LABELS without an id uniqueness
+    constraint: drop the plain id index (Neo4j refuses a constraint while one
+    exists; the constraint brings its own index), then create the constraint.
+    If creation fails (duplicate ids already in the graph) the plain index is
+    restored and this raises, failing the step before any cleanup.
+    Cartography's own `CREATE INDEX IF NOT EXISTS ... ON (n.id)` is a no-op
+    once the constraint exists (verified on Neo4j 5.26). Returns labels created.
+    """
+    created = []
+    for label in _missing_constraints(session):
+        for r in session.run(_PLAIN_ID_INDEX_QUERY, label=label).data():
+            session.run(f"DROP INDEX `{r['name']}` IF EXISTS").consume()
+        try:
+            session.run(
+                f"CREATE CONSTRAINT `g2_unique_{label}_id` IF NOT EXISTS "
+                f"FOR (n:`{label}`) REQUIRE n.id IS UNIQUE"
+            ).consume()
+        except neo4j.exceptions.Neo4jError:
+            if label not in _missing_constraints(session):
+                continue  # created concurrently by another step
+            session.run(f"CREATE INDEX IF NOT EXISTS FOR (n:`{label}`) ON (n.id)").consume()
+            raise
+        logger.warning("Created uniqueness constraint on %s.id", label)
+        created.append(label)
+    return created
+
+
 def _common(update_tag: int) -> dict[str, Any]:
     return {"UPDATE_TAG": update_tag}
 
@@ -599,6 +826,44 @@ def _common(update_tag: int) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # org_core
 # ---------------------------------------------------------------------------
+
+
+# GitHub 403s /repos/{o}/{r}/rulesets for some private repos with this message
+# (seen on an archived repo in an enterprise org). Upstream fetches
+# every repo's rulesets in one call, so one such 403 failed the whole
+# privileged fetch: no branch protection rules or rulesets for the org, and
+# the rulesets cleanup skipped. GitHub serves no rulesets for these repos, so
+# they get an empty list. Any other 403 (missing permission, secondary rate
+# limit) still raises and marks rulesets unsafe.
+_PLAN_RESTRICTED_MARKER = "upgrade to github pro"
+
+
+@contextlib.contextmanager
+def _plan_restricted_rulesets_as_empty(skipped: list[str]):
+    original = repos.fetch_all_rest_api_pages
+
+    def fetch(token, base_url, endpoint, *args, **kwargs):
+        try:
+            return original(token, base_url, endpoint, *args, **kwargs)
+        except requests.exceptions.HTTPError as err:
+            resp = err.response
+            if (
+                endpoint.endswith("/rulesets")
+                and resp is not None
+                and resp.status_code == 403
+                and _PLAN_RESTRICTED_MARKER in (resp.text or "").lower()
+            ):
+                repo = endpoint.split("/")[3]
+                logger.warning("Rulesets unavailable for %s (plan-restricted); treating as none", repo)
+                skipped.append(repo)
+                return []
+            raise
+
+    repos.fetch_all_rest_api_pages = fetch
+    try:
+        yield
+    finally:
+        repos.fetch_all_rest_api_pages = original
 
 
 def _org_core(session: neo4j.Session, token: Any, org: str, update_tag: int) -> dict[str, Any]:
@@ -611,19 +876,20 @@ def _org_core(session: neo4j.Session, token: Any, org: str, update_tag: int) -> 
       external_identities.sync-> GraphJob(GitHubExternalIdentitySchema)
       personal_access_tokens.sync -> cleanup_personal_access_tokens
       app_installations.sync  -> app_installations.cleanup
-      dependabot_alerts.sync  -> dependabot_alerts.cleanup
-      teams.sync_github_teams -> teams.cleanup
       webhooks.sync (org hooks only here; repo hooks in repo step) -> webhooks.cleanup
       actions.sync (org secrets/variables only here) -> cleanup_org_level
-      repos.sync (non-dependency half) -> cleanup_github_branches,
+      repos.sync (non-dependency, non-collaborator half) -> cleanup_github_branches,
                                           cleanup_branch_protection_rules, cleanup_rulesets
+    Dependabot alerts, teams and repo collaborators are the follow-on steps
+    (_ORG_STEPS).
     Returns cleanup_safe flags for org-level data so org_finalize can gate on them.
     """
     common = _common(update_tag)
     org_url = github_org_url(GRAPHQL_URL, org)
     safe: dict[str, bool] = {}
-    # Validate the split config first: a bad config fails before any work.
+    # Validate the split and selection config first: a bad config fails before any work.
     org_splits = _validate_splits(_load_splits(), org)
+    selection = _validate_repo_selection(_load_repo_selection(), org)
 
     # Classic PAT for org-owner-only data the App can never read (domains,
     # GHCR). None if this org has no PAT configured; callers then fall back to
@@ -669,26 +935,18 @@ def _org_core(session: neo4j.Session, token: Any, org: str, update_tag: int) -> 
 
     privileged: dict[str, dict[str, Any]] = {}
     safe["rulesets"] = True
+    rulesets_unavailable: list[str] = []
     if repos._repos_need_privileged_details(repos_json):
         try:
-            privileged = repos.get_repo_privileged_details_by_url(token, GRAPHQL_URL, org)
+            with _plan_restricted_rulesets_as_empty(rulesets_unavailable):
+                privileged = repos.get_repo_privileged_details_by_url(token, GRAPHQL_URL, org)
         except Exception:  # noqa: BLE001 — upstream: RequestException/ValueError
             safe["rulesets"] = False
             logger.warning("Privileged repo details failed for %s", org, exc_info=True)
     repos_json, _, _ = repos._merge_repos_with_privileged_details(repos_json, privileged)
 
-    direct: dict[str, Any] = {}
-    outside: dict[str, Any] = {}
-    try:
-        direct = repos._get_repo_collaborators_for_multiple_repos(
-            repos_json, "DIRECT", org, GRAPHQL_URL, token
-        )
-        outside = repos._get_repo_collaborators_for_multiple_repos(
-            repos_json, "OUTSIDE", org, GRAPHQL_URL, token
-        )
-    except TypeError:
-        logger.warning("Unable to list repo collaborators for %s", org, exc_info=True)
-
+    # Collaborators are loaded by org_collaborators (one call per repo that has
+    # any; too slow to share an invocation with the rest of org_core).
     sec = repos.get_repo_security_and_analysis_by_url(token, GRAPHQL_URL, org)
     for r in repos_json:
         if r is not None and r.get("url") in sec:
@@ -703,7 +961,7 @@ def _org_core(session: neo4j.Session, token: Any, org: str, update_tag: int) -> 
             r.pop("dependencyGraphManifests", None)
             r["requirements"] = None
             r["setupCfg"] = None
-    repo_data = repos.transform(repos_json, direct, outside)
+    repo_data = repos.transform(repos_json, {}, {})
 
     owner_org_id = next(
         (r["owner_org_id"] for r in repo_data["repos"] if r.get("owner_org_id")),
@@ -737,14 +995,8 @@ def _org_core(session: neo4j.Session, token: Any, org: str, update_tag: int) -> 
         session, webhooks.transform_webhooks(org_hooks or [], {}, org_url), org_url, update_tag
     )
 
-    dep = dependabot_alerts.get(token, GRAPHQL_URL, org)
-    safe["dependabot"] = dep.cleanup_safe
-    if dep.cleanup_safe:
-        t = dependabot_alerts.transform(dep.alerts)
-        dependabot_alerts.load_users(session, t["users"], update_tag)
-        dependabot_alerts.load_alerts(session, t["alerts"], update_tag, org_url)
-
-    _sync_teams_no_cleanup(session, token, org, update_tag)
+    # Dependabot alerts, teams, and collaborators run as their own steps
+    # (org_dependabot, org_teams, org_collaborators) right after org_core.
 
     org_secrets = actions.get_org_secrets(token, GRAPHQL_URL, org)
     if org_secrets:
@@ -758,13 +1010,117 @@ def _org_core(session: neo4j.Session, token: Any, org: str, update_tag: int) -> 
         )
 
     repo_names = sorted(r["name"] for r in repo_data["repos"])
-    items = build_items(repo_names, org_splits)
+    selected = select_repos(_list_repo_activity(token, org), selection, update_tag)
+    # Only repos org_core loaded: the activity listing is a separate call, and
+    # a repo created between the two has no node for the repo step to read.
+    loaded = set(repo_names)
+    selected = [n for n in selected if n in loaded]
+    logger.info("%s: %d of %d repos selected for the repo step", org, len(selected), len(repo_names))
+    items = build_items(selected, org_splits)
     return {
         "items": items,
+        "groups": build_groups(items),
         "repoCount": len(repo_names),
+        "selectedRepoCount": len(selected),
         "reposComplete": repos_complete,
+        "rulesetsUnavailable": rulesets_unavailable,
         "orgSafe": safe,
     }
+
+
+# ---------------------------------------------------------------------------
+# org_core follow-on steps: org-level modules too slow or too memory-hungry to
+# share org_core's invocation in a large org. Each runs after org_core (they
+# MATCH repo nodes it loaded), under the same tag, with no cleanup. Each
+# returns {"orgSafe": {...}}; the org-orchestrator merges them into org_core's.
+# ---------------------------------------------------------------------------
+
+_REPO_COLLAB_COUNTS_QUERY = """
+query($org: String!, $cursor: String) {
+  organization(login: $org) {
+    repositories(first: 50, after: $cursor) {
+      pageInfo { endCursor hasNextPage }
+      nodes {
+        name
+        url
+        directCollaborators: collaborators(affiliation: DIRECT) { totalCount }
+        outsideCollaborators: collaborators(affiliation: OUTSIDE) { totalCount }
+      }
+    }
+  }
+}
+"""
+
+
+def _list_repo_collab_counts(token: Any, org: str) -> list[dict[str, Any]]:
+    """
+    The fields repos._get_repo_collaborators_for_multiple_repos() reads (name,
+    url, direct/outside totalCount), without org_core's full repo listing.
+    Null nodes and null counts pass through; upstream skips both.
+    """
+    out: list[dict[str, Any]] = []
+    cursor: str | None = None
+    while True:
+        resp = call_github_api(
+            _REPO_COLLAB_COUNTS_QUERY, json.dumps({"org": org, "cursor": cursor}), token, GRAPHQL_URL
+        )
+        conn = ((resp.get("data") or {}).get("organization") or {}).get("repositories")
+        if conn is None:
+            raise RuntimeError(f"{org}: collaborator count listing failed: {resp.get('errors')}")
+        out.extend(conn.get("nodes") or [])
+        page = conn.get("pageInfo") or {}
+        if not page.get("hasNextPage"):
+            return out
+        cursor = page.get("endCursor")
+
+
+def _org_collaborators(session: neo4j.Session, token: Any, org: str, update_tag: int) -> dict[str, Any]:
+    """
+    The collaborator half of repos.sync(): DIRECT and OUTSIDE collaborators
+    for every repo. Same upstream fetch/transform/load; cleanup stays in
+    unscoped_cleanup, as before.
+    """
+    repo_counts = _list_repo_collab_counts(token, org)
+    direct: dict[str, Any] = {}
+    outside: dict[str, Any] = {}
+    try:
+        direct = repos._get_repo_collaborators_for_multiple_repos(
+            repo_counts, "DIRECT", org, GRAPHQL_URL, token
+        )
+        outside = repos._get_repo_collaborators_for_multiple_repos(
+            repo_counts, "OUTSIDE", org, GRAPHQL_URL, token
+        )
+    except TypeError:
+        logger.warning("Unable to list repo collaborators for %s", org, exc_info=True)
+    for affiliation, by_url in (("DIRECT", direct), ("OUTSIDE", outside)):
+        transformed: dict[str, list[Any]] = {p: [] for p in ("ADMIN", "MAINTAIN", "READ", "TRIAGE", "WRITE")}
+        for repo_url, collabs in by_url.items():
+            repos._transform_collaborators(repo_url, collabs, transformed)
+        repos.load_collaborators(session, update_tag, transformed, affiliation)
+    return {"orgSafe": {}}
+
+
+def _org_dependabot(session: neo4j.Session, token: Any, org: str, update_tag: int) -> dict[str, Any]:
+    """dependabot_alerts.sync() minus its trailing cleanup."""
+    org_url = github_org_url(GRAPHQL_URL, org)
+    dep = dependabot_alerts.get(token, GRAPHQL_URL, org)
+    if dep.cleanup_safe:
+        t = dependabot_alerts.transform(dep.alerts)
+        dependabot_alerts.load_users(session, t["users"], update_tag)
+        dependabot_alerts.load_alerts(session, t["alerts"], update_tag, org_url)
+    return {"orgSafe": {"dependabot": dep.cleanup_safe}}
+
+
+def _org_teams(session: neo4j.Session, token: Any, org: str, update_tag: int) -> dict[str, Any]:
+    _sync_teams_no_cleanup(session, token, org, update_tag)
+    return {"orgSafe": {}}
+
+
+_ORG_STEPS = {
+    "org_collaborators": _org_collaborators,
+    "org_dependabot": _org_dependabot,
+    "org_teams": _org_teams,
+}
 
 
 def _sync_teams_no_cleanup(session: neo4j.Session, token: Any, org: str, update_tag: int) -> None:
@@ -1432,7 +1788,8 @@ def _get_manifest_range(token: Any, org: str, repo: str, lo: int, hi: int | None
 
 
 # Carry-forward: re-stamp a manifest that still EXISTS (it is in this run's
-# listing) but whose dependencies could not be fetched this run, plus every
+# listing) but whose dependencies could not be fetched this run (a placeholder
+# node is created first if it was never fetched), plus every
 # edge/node that cleanup would otherwise delete because of it:
 #   (Repo)-[:HAS_MANIFEST]->(m), (Org)-[:RESOURCE]->(m)      org manifest cleanup
 #   (m)-[:HAS_DEP]->(d), d                                   global dependency cleanup
@@ -1461,13 +1818,47 @@ SET rq.lastupdated = $update_tag
 RETURN count(DISTINCT m) AS carried
 """
 
-# Set ONLY on a real fetch. Custom (non-cartography) property, g2_-prefixed so
-# it cannot collide with a future upstream field. Staleness of a manifest =
+# Set ONLY on a real fetch. Custom (non-cartography) properties, g2_-prefixed so
+# they cannot collide with a future upstream field. Staleness of a manifest =
 # lastupdated - g2_last_fetched (seconds since its dependencies were fetched).
+# A fetch ends any failure streak (see _MARK_FAILED_QUERY); g2_last_recovered
+# records the run that ended one (not counted when the failure was earlier in
+# this same run, i.e. a retried repo step).
 _MARK_FETCHED_QUERY = """
 UNWIND $manifest_ids AS mid
 MATCH (m:GitHubDependencyGraphManifest {id: mid})
-SET m.g2_last_fetched = $update_tag
+SET m.g2_last_recovered = CASE WHEN coalesce(m.g2_fail_streak, 0) > 0
+                                    AND coalesce(m.g2_last_failed, -1) <> $update_tag
+                               THEN $update_tag ELSE m.g2_last_recovered END,
+    m.g2_fail_streak = 0,
+    m.g2_first_failed = null,
+    m.g2_fail_count = coalesce(m.g2_fail_count, 0),
+    m.g2_last_fetched = $update_tag
+"""
+
+# A manifest that still failed after the in-run retry. Per manifest:
+#   g2_fail_streak   consecutive failed runs (reset to 0 by a fetch)
+#   g2_first_failed  update_tag of the run that started the current streak
+#   g2_fail_count    lifetime failed runs (never reset)
+#   g2_last_failed   update_tag of the last failed run; also makes a re-run of
+#                    the same repo step (same tag) count once, not twice
+# first_failed is SET before streak so it reads the pre-update streak under
+# either SET evaluation order.
+_MARK_FAILED_QUERY = """
+UNWIND $manifest_ids AS mid
+MATCH (m:GitHubDependencyGraphManifest {id: mid})
+WHERE coalesce(m.g2_last_failed, -1) <> $update_tag
+SET m.g2_first_failed = CASE WHEN coalesce(m.g2_fail_streak, 0) = 0
+                             THEN $update_tag ELSE m.g2_first_failed END,
+    m.g2_fail_streak = coalesce(m.g2_fail_streak, 0) + 1,
+    m.g2_fail_count = coalesce(m.g2_fail_count, 0) + 1,
+    m.g2_last_failed = $update_tag
+"""
+
+_EXISTING_MANIFESTS_QUERY = """
+UNWIND $ids AS mid
+MATCH (m:GitHubDependencyGraphManifest {id: mid})
+RETURN m.id AS id, m.g2_last_fetched AS last_fetched
 """
 
 
@@ -1475,27 +1866,64 @@ def _write(session: neo4j.Session, query: str, **params: Any) -> list[dict[str, 
     return session.execute_write(lambda tx: tx.run(query, **params).data())
 
 
-def _carry_forward(
-    session: neo4j.Session, repo_url: str, failed_paths: list[str], update_tag: int
-) -> tuple[int, list[str]]:
+def _placeholder_manifests(
+    repo_url: str, paths: list[str], default_branch: str | None
+) -> list[dict[str, Any]]:
     """
-    Re-stamp carried-forward manifests. Returns (carried, never_synced). A
-    failed manifest with no prior copy in the graph cannot be carried forward;
-    it is absent until a run fetches it (and there is nothing to wrongly delete).
+    Manifest rows for failed manifests with no node yet: upstream's transform
+    of a manifest with no dependency data, with dependencies_count null
+    (unknown, not 0).
+    """
+    out: list[dict[str, Any]] = []
+    repos._transform_dependency_manifests(
+        {"nodes": [{"blobPath": p, "dependencies": None} for p in paths]},
+        repo_url, out, default_branch,
+    )
+    for m in out:
+        m["dependencies_count"] = None
+    return out
+
+
+def _carry_forward(
+    session: neo4j.Session,
+    repo_url: str,
+    failed_paths: list[str],
+    update_tag: int,
+    owner_org_id: str,
+    default_branch: str | None,
+) -> dict[str, Any]:
+    """
+    For manifests that still failed after the retry:
+      - no node yet (never fetched): create a placeholder node (path only, no
+        dependencies, g2_last_fetched null) so later runs carry it forward and
+        track its streak like any other;
+      - re-stamp every one with its edges and dependencies (_CARRY_FORWARD_QUERY);
+      - update the failure fields (_MARK_FAILED_QUERY).
+    never_synced: failed manifests with no fetch on record (placeholder or new).
+    restamped_ok is False if fewer were re-stamped than failed (e.g. a manifest
+    node missing its HAS_MANIFEST edge): cleanup would delete data this run
+    could not refresh.
     """
     if not failed_paths:
-        return 0, []
+        return {"carried": 0, "never_synced": [], "restamped_ok": True}
     ids = [f"{repo_url}#{p}" for p in failed_paths]
+    existing = session.execute_read(read_list_of_dicts_tx, _EXISTING_MANIFESTS_QUERY, ids=ids)
+    fetched_before = {r["id"]: r["last_fetched"] is not None for r in existing}
+    missing = [p for p, i in zip(failed_paths, ids) if i not in fetched_before]
+    never = [p for p, i in zip(failed_paths, ids) if not fetched_before.get(i, False)]
+    if missing:
+        repos.load_github_dependency_manifests(
+            session, update_tag, _placeholder_manifests(repo_url, missing, default_branch), owner_org_id
+        )
     rows = _write(session, _CARRY_FORWARD_QUERY, manifest_ids=ids, repo_url=repo_url, update_tag=update_tag)
-    carried = rows[0]["carried"] if rows else 0
-    existing = session.execute_read(
-        read_list_of_dicts_tx,
-        "UNWIND $ids AS mid MATCH (m:GitHubDependencyGraphManifest {id: mid}) RETURN m.id AS id",
-        ids=ids,
-    )
-    have = {r["id"] for r in existing}
-    never = [p for p, i in zip(failed_paths, ids) if i not in have]
-    return carried, never
+    restamped = rows[0]["carried"] if rows else 0
+    _write(session, _MARK_FAILED_QUERY, manifest_ids=ids, update_tag=update_tag)
+    return {
+        "carried": len(ids) - len(never),
+        "never_synced": never,
+        "restamped_ok": restamped == len(ids),
+        "restamped": restamped,
+    }
 
 
 def _repo_deps(
@@ -1512,8 +1940,9 @@ def _repo_deps(
     or one manifest-position range of it (unsplit repo = [0, end)).
 
     cleanup_safe means "every manifest that EXISTS in this range is represented
-    under this update_tag": fetched, or carried forward from a previous run. It
-    is False only if a failed manifest had no previous copy to carry forward.
+    under this update_tag": fetched, carried forward from a previous run, or a
+    placeholder for one never fetched. It is False only if carry-forward
+    re-stamped fewer manifests than failed (see _carry_forward).
     Returns (manifests, cleanup_safe, info).
     """
     repo_url = row["url"]
@@ -1550,21 +1979,30 @@ def _repo_deps(
     if manifests:
         _write(session, _MARK_FETCHED_QUERY, manifest_ids=[m["id"] for m in manifests], update_tag=update_tag)
 
-    carried, never_synced = _carry_forward(session, repo_url, r["failed_paths"], update_tag)
+    cf = _carry_forward(
+        session, repo_url, r["failed_paths"], update_tag, owner_org_id, row["defaultbranch"]
+    )
+    never_synced = cf["never_synced"]
     info = {
         "manifestTotal": r["total"],
         "manifestRange": [lo, hi],
         "manifestsFetched": len(manifests_raw),
         "manifestsRetried": r["retried"],
-        "manifestsCarriedForward": carried,
+        "manifestsCarriedForward": cf["carried"],
         "manifestsNeverSynced": len(never_synced),
     }
     if never_synced:
         logger.warning(
-            "%s: %d manifest(s) failed with no previous copy to carry forward: %s",
+            "%s: %d manifest(s) failed and have never been fetched (placeholder): %s",
             name, len(never_synced), never_synced,
         )
-    return manifests, not never_synced, info
+    if not cf["restamped_ok"]:
+        logger.warning(
+            "%s: carry-forward re-stamped %d of %d failed manifest(s) %s (node missing its "
+            "HAS_MANIFEST edge?); disabling manifest cleanup.",
+            name, cf["restamped"], len(r["failed_paths"]), r["failed_paths"],
+        )
+    return manifests, cf["restamped_ok"], info
 
 
 _REPO_MANIFESTS_QUERY = """
@@ -1741,6 +2179,31 @@ def _org_repo_safety(session: neo4j.Session, org_url: str, update_tag: int) -> d
     return {flag: flag not in unsafe for flag in REPO_SAFE_FLAGS}
 
 
+# Per-run manifest counts for org_finalize's output, from the fields
+# _MARK_FETCHED_QUERY / _MARK_FAILED_QUERY set under this run's tag.
+_MANIFEST_RUN_COUNTS_QUERY = """
+MATCH (:GitHubOrganization {id: $org_url})-[:RESOURCE]->(m:GitHubDependencyGraphManifest)
+WHERE m.lastupdated = $update_tag
+WITH m, coalesce(m.g2_last_failed, -1) = $update_tag
+          AND coalesce(m.g2_last_fetched, -1) <> $update_tag AS failed
+RETURN count(CASE WHEN m.g2_last_fetched = $update_tag THEN 1 END) AS fetched,
+       count(CASE WHEN failed AND m.g2_last_fetched IS NOT NULL THEN 1 END) AS carriedForward,
+       count(CASE WHEN failed AND m.g2_last_fetched IS NULL THEN 1 END) AS neverSynced,
+       count(CASE WHEN failed AND m.g2_fail_streak >= $repeat_threshold THEN 1 END) AS failingRepeatedly,
+       count(CASE WHEN m.g2_last_recovered = $update_tag THEN 1 END) AS recovered
+"""
+
+MANIFEST_REPEAT_FAIL_THRESHOLD = 3
+
+
+def _manifest_run_counts(session: neo4j.Session, org_url: str, update_tag: int) -> dict[str, int]:
+    rows = session.execute_read(
+        read_list_of_dicts_tx, _MANIFEST_RUN_COUNTS_QUERY, org_url=org_url,
+        update_tag=update_tag, repeat_threshold=MANIFEST_REPEAT_FAIL_THRESHOLD,
+    )
+    return rows[0] if rows else {}
+
+
 def _org_finalize(
     session: neo4j.Session,
     token: Any,
@@ -1754,17 +2217,24 @@ def _org_finalize(
     common = _common(update_tag)
     org_url = github_org_url(GRAPHQL_URL, org)
 
-    # Source of truth for "every repo" is GitHub right now, not org_core's
-    # output — a repo created mid-run would otherwise be silently cleaned up.
-    current = sorted(r["name"] for r in repos.get(token, GRAPHQL_URL, org) if r is not None)
+    # Source of truth for "every selected repo" is GitHub right now, not
+    # org_core's output — a repo created mid-run would otherwise be silently
+    # cleaned up. Unselected repos keep their repo node (org_core loaded it);
+    # their per-repo data is cleaned up below like any repo this run didn't touch.
+    activity = _list_repo_activity(token, org)
     org_splits = _validate_splits(_load_splits(), org)
-    problems = _check_repo_coverage(build_items(current, org_splits), ran_items, failed)
+    selection = _validate_repo_selection(_load_repo_selection(), org)
+    expected = _selected_at_finalize(
+        activity, selection, update_tag, {i["repo"] for i in ran_items}
+    )
+    problems = _check_repo_coverage(build_items(expected, org_splits), ran_items, failed)
     if problems:
         raise RuntimeError(
             f"org_finalize refused to clean up {org}: {len(problems)} coverage problem(s): "
             + "; ".join(problems[:20])
         )
     repo_safe = _org_repo_safety(session, org_url, update_tag)
+    manifest_counts = _manifest_run_counts(session, org_url, update_tag)
 
     skipped: list[str] = []
 
@@ -1832,7 +2302,12 @@ def _org_finalize(
             session, token, GRAPHQL_URL, org, update_tag, common, repo_rows, workflows=wf_rows
         )
 
-    return {"skippedCleanups": skipped, "repoCount": len(current)}
+    return {
+        "skippedCleanups": skipped,
+        "repoCount": len(activity),
+        "selectedRepoCount": len(expected),
+        "manifests": manifest_counts,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1869,7 +2344,10 @@ def _check_all_orgs_finalized(org_results: list[dict[str, Any]], update_tag: int
 # entrypoint
 # ---------------------------------------------------------------------------
 
-STEPS = ("expand_targets", "org_core", "ghcr_expand", "ghcr", "repo", "org_finalize", "unscoped_cleanup")
+STEPS = (
+    "expand_targets", "org_core", "org_collaborators", "org_dependabot", "org_teams",
+    "ghcr_expand", "ghcr", "repo", "org_finalize", "unscoped_cleanup",
+)
 
 
 def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
@@ -1902,6 +2380,7 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             if not names:
                 raise ValueError("event.repos must be a non-empty list")
             result["items"] = build_items(names, _validate_splits(_load_splits(), org))
+            result["groups"] = build_groups(result["items"])
             result["status"] = "SUCCEEDED"
             return result
         if step == "ghcr_expand":
@@ -1928,9 +2407,17 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                 # No App token needed: GHCR is PAT-only (_get_domains_credential).
                 result.update(_ghcr(session, org, update_tag, int(event.get("part", 0))))
             else:
+                if step in ("org_core", "repo"):
+                    # org_core before every full run's repo Map; repo too, for
+                    # targeted runs (no org_core). Steady state: one SHOW query.
+                    created = _ensure_unique_constraints(session)
+                    if created:
+                        result["constraintsCreated"] = created
                 token = _get_credential(org)
                 if step == "org_core":
                     result.update(_org_core(session, token, org, update_tag))
+                elif step in _ORG_STEPS:
+                    result.update(_ORG_STEPS[step](session, token, org, update_tag))
                 elif step == "repo":
                     result.update(
                         _repo(session, token, org, repo, int(event.get("part", 0)), update_tag)

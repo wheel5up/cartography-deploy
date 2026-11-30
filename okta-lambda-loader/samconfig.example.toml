@@ -11,4 +11,9 @@ parameter_overrides = [
   "VpcId=vpc-0123456789abcdef0",
   "SubnetId=subnet-0123456789abcdef0",
   "OktaOrgId=my-org"
+  # Optional: override the template's DefaultSplitsJson when the org has more
+  # than 200 applications (add a comma after the previous line). Keep it here
+  # rather than only in SSM: a deploy that changes this value overwrites
+  # /cartography/okta-lambda/default-splits.
+  # """DefaultSplitsJson='[{"steps":["organization","users","groups","user_types","factors","log_streams","coverage"]},{"steps":["applications:0:100"]},{"steps":["applications:100:200"]},{"steps":["applications:200:300"]},{"steps":["applications:cleanup","origins","authenticators","awssaml"]},{"steps":["devices","network_zones","api_tokens","policies"]},{"steps":["sync_complete"]}]'"""
 ]
