@@ -37,6 +37,7 @@ Loaders, with their default schedule (UTC):
 | `snowflake-lambda-loader/` | Snowflake | 07:00 |
 | `kandji-lambda-loader/` | Kandji (Iru) | 08:00 |
 | `salesforce-lambda-loader/` | Salesforce | 08:30 (disabled by default) |
+| `googleworkspace-lambda-loader/` | Google Workspace (via `gcp/`) | 08:45 |
 | `anthropic-lambda-loader/` | Anthropic | 09:00 |
 | `crowdstrike-lambda-loader/` | CrowdStrike Falcon | 09:30 |
 | `ontology-lambda-loader/` | Cartography ontology | 10:00 |

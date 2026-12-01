@@ -33,6 +33,7 @@ Parameters:
       /cartography/crowdstrike-lambda-loader,
       /cartography/gcp-lambda-loader,
       /cartography/github-lambda-loader,
+      /cartography/googleworkspace-lambda-loader,
       /cartography/k8s-lambda-loader,
       /cartography/kandji-lambda-loader,
       /cartography/okta-lambda-loader,

@@ -1,0 +1,15 @@
+# Runtime deps for the Google Workspace Lambda loader. NOT `pip install
+# cartography`; cartography's source is vendored by the Makefile from the
+# pinned fork tag.
+#
+# cartography.intel.googleworkspace imports googleapiclient and google.auth /
+# google.oauth2; cartography core needs boto3 (util.py), neo4j, backoff and
+# statsd. Google pins match ../gcp-lambda-loader/requirements.txt.
+boto3==1.43.125
+neo4j==6.4.1
+backoff==2.2.1
+statsd==4.0.1
+requests==2.34.2
+google-api-python-client==2.200.0
+google-auth==2.62.1
+google-auth-httplib2==0.4.4
