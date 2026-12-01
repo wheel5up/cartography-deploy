@@ -24,3 +24,12 @@ output "lambda_credential_config" {
     }
   })
 }
+
+output "workspace_service_account_email" {
+  value = google_service_account.workspace.email
+}
+
+# Client ID for Admin console > Security > API controls > Domain-wide delegation.
+output "workspace_service_account_client_id" {
+  value = google_service_account.workspace.unique_id
+}

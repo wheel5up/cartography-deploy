@@ -56,3 +56,8 @@ variable "impersonators" {
   type        = list(string)
   default     = []
 }
+
+variable "aws_workspace_lambda_role_name" {
+  description = "IAM role of the Google Workspace loader Lambda: cartography-googleworkspace-loader-<region>."
+  type        = string
+}

@@ -23,6 +23,8 @@ locals {
     "notebooks.googleapis.com",
     "cloudasset.googleapis.com",
     "apikeys.googleapis.com",
+    "admin.googleapis.com",         # Google Workspace: Admin SDK Directory
+    "cloudidentity.googleapis.com", # Google Workspace: groups, devices
   ]
 
   org_role_grants = {
@@ -30,7 +32,8 @@ locals {
     "${pair[0]}|${pair[1]}" => { org_id = var.scanned_org_ids[pair[0]], role = pair[1] }
   }
 
-  lambda_assumed_role = "arn:aws:sts::${var.aws_account_id}:assumed-role/${var.aws_lambda_role_name}"
+  lambda_assumed_role           = "arn:aws:sts::${var.aws_account_id}:assumed-role/${var.aws_lambda_role_name}"
+  workspace_lambda_assumed_role = "arn:aws:sts::${var.aws_account_id}:assumed-role/${var.aws_workspace_lambda_role_name}"
 }
 
 # --- Host project -----------------------------------------------------------
@@ -122,8 +125,8 @@ resource "google_iam_workload_identity_pool_provider" "aws" {
     "attribute.aws_role" = "assertion.arn.contains('assumed-role') ? assertion.arn.extract('{account_arn}assumed-role/') + 'assumed-role/' + assertion.arn.extract('assumed-role/{role_name}/') : assertion.arn"
   }
 
-  # Only the loader's Lambda role can exchange tokens at all.
-  attribute_condition = "attribute.aws_role == '${local.lambda_assumed_role}'"
+  # Only the loaders' Lambda roles can exchange tokens at all.
+  attribute_condition = "attribute.aws_role in ['${local.lambda_assumed_role}', '${local.workspace_lambda_assumed_role}']"
 }
 
 resource "google_service_account_iam_member" "wif" {
@@ -136,6 +139,36 @@ resource "google_service_account_iam_member" "wif" {
 resource "google_service_account_iam_member" "impersonators" {
   for_each           = toset(var.impersonators)
   service_account_id = google_service_account.cartography.name
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = each.value
+}
+
+# --- Google Workspace (domain-wide delegation, no keys, no GCP roles) -------
+
+resource "google_service_account" "workspace" {
+  project      = google_project.cartography.project_id
+  account_id   = "cartography-workspace"
+  display_name = "Cartography Google Workspace (domain-wide delegation)"
+  depends_on   = [google_project_service.apis]
+}
+
+# Keyless DWD: the SA signs its own JWT assertion via iamcredentials signJwt.
+resource "google_service_account_iam_member" "workspace_self_sign" {
+  service_account_id = google_service_account.workspace.name
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = "serviceAccount:${google_service_account.workspace.email}"
+}
+
+resource "google_service_account_iam_member" "workspace_wif" {
+  service_account_id = google_service_account.workspace.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.aws.name}/attribute.aws_role/${local.workspace_lambda_assumed_role}"
+}
+
+# Local testing: lets listed humans mint short-lived tokens as the SA.
+resource "google_service_account_iam_member" "workspace_impersonators" {
+  for_each           = toset(var.impersonators)
+  service_account_id = google_service_account.workspace.name
   role               = "roles/iam.serviceAccountTokenCreator"
   member             = each.value
 }
